@@ -7,12 +7,11 @@ from tempfile import NamedTemporaryFile
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
-
 from identity import IdentityError, login, logout
 from import_api import SmartOSError, import_workbook, preview_workbook, run_import_job
 from jobs import create_job, load_job, public_job, start_worker, update_progress
 from onboarding import issue
+from pydantic import BaseModel
 
 CORS_ORIGINS = [
     "http://localhost:3000",

@@ -11,7 +11,13 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
 
-from identity import IdentityError, graphql, namespace_of, refresh_tokens, service_graphql_url
+from identity import (
+    IdentityError,
+    graphql,
+    namespace_of,
+    refresh_tokens,
+    service_graphql_url,
+)
 from onboarding import (
     LABELS,
     PACKAGE_TYPE_LABEL,
@@ -2071,7 +2077,14 @@ def import_workbook(
 
 def run_import_job(job_id: str) -> None:
     """Background worker entry: load job, import with checkpoint progress."""
-    from jobs import cleanup_workbook, load_job, public_job, save_job, update_progress, workbook_path
+    from jobs import (
+        cleanup_workbook,
+        load_job,
+        public_job,
+        save_job,
+        update_progress,
+        workbook_path,
+    )
 
     job = load_job(job_id)
     if not job:
