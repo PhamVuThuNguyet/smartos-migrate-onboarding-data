@@ -7,6 +7,7 @@ import re
 import threading
 import unicodedata
 from calendar import monthrange
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable
@@ -94,6 +95,8 @@ def pms_issue_placement(message: str, booking: dict | None = None) -> tuple[str,
     if "package" in lowered or "gói" in lowered or "pricetype" in lowered.replace(" ", ""):
         return LABELS["package_type"], text
     compact = lowered.replace(" ", "")
+    if "lotname" in compact:
+        return LABELS["lot_name"], text
     if "iszone" in compact or "roomtype" in compact or ("zone" in lowered and "timezone" not in compact):
         return LABELS["room_type"], text
     if "phương thức thanh toán" in lowered or "paymentmethod" in lowered.replace(" ", ""):
@@ -102,7 +105,7 @@ def pms_issue_placement(message: str, booking: dict | None = None) -> tuple[str,
         return LABELS["email"], text
     if "mã số thuế" in lowered or "tax" in lowered:
         return LABELS["tax"], text
-    if "mẫu hợp đồng" in lowered or "contract template" in lowered:
+    if "mẫu hợp đồng" in lowered or "contract template" in lowered or "contracttemplate" in compact:
         return LABELS["template"], text
     if "số hợp đồng" in lowered:
         return LABELS["contract_no"], text
@@ -194,11 +197,11 @@ def is_completed_booking(value) -> bool:
 
 
 def search_text(value: str) -> str:
-    """Same folding as SmartOS getSearchText: drop accents, spaces become hyphens."""
-    folded = unicodedata.normalize("NFKD", value or "")
+    """Same folding as SmartOS getSearchText: drop accents and preserve spaces/punctuation."""
+    folded = unicodedata.normalize("NFD", value or "")
     folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
     folded = folded.replace("đ", "d").replace("Đ", "d")
-    return re.sub(r" +", "-", folded.strip()).lower()
+    return folded.strip().lower()
 
 
 def add_months(day: date, months: int) -> date:
@@ -379,6 +382,8 @@ class Importer:
 
     def record_booking_issue(self, booking: dict, error, action: str = "booking"):
         column, detail = pms_issue_placement(str(error), booking)
+        if action == "contract" and column == LABELS["room"]:
+            column = LABELS["template"]
         name = booking.get("name") or ""
         spaces = booking.get("spaces") or []
         if column == LABELS["room"] and spaces:
@@ -711,6 +716,7 @@ class Importer:
         payload = {
             "name": i18n(space["room"]),
             "area": space["area"],
+            "minRent": 0,
             "floorId": floor_id,
             "locationId": self.locations[building],
             "isZone": is_zone,
@@ -947,13 +953,18 @@ class Importer:
             self.urls["reservation"],
             "bookings",
             "BookingQueryInput",
-            "id code status startTime endTime roomIds zoneIds rentalType applyTax",
+            "id code status startTime endTime roomIds zoneIds rentalType applyTax"
+            + (" areaLots { zoneId name leasedArea }" if is_zone else ""),
             {
                 "locationId": {"eq": self.locations[booking["building"]]},
                 "primaryCustomerId": {"eq": self.customers[self.customer_key(booking)]},
             },
         )
         wanted = set(resource_ids)
+        wanted_lots = Counter(
+            (str(room["id"]), space["lot_name"], float(space["area"]))
+            for space, room in ready
+        ) if is_zone else None
         matches = []
         for item in found:
             if is_canceled_booking(item.get("status")):
@@ -961,10 +972,20 @@ class Importer:
             if as_day(item.get("startTime")) != start or as_day(item.get("endTime")) != end:
                 continue
             if self.booking_resource_ids(item, is_zone) == wanted:
+                if is_zone:
+                    existing_lots = Counter(
+                        (str(lot["zoneId"]), lot["name"], float(lot["leasedArea"]))
+                        for lot in item.get("areaLots") or []
+                    )
+                    if existing_lots != wanted_lots:
+                        continue
                 matches.append(item)
         return matches
 
     def overlapping_booking(self, booking: dict, ready: list) -> dict | None:
+        # A Zone can host concurrent lots. PMS checks leased area against available area.
+        if booking.get("is_zone"):
+            return None
         reused = [(space, room) for space, room in ready if room.get("reused")]
         if not reused:
             return None
@@ -1150,31 +1171,35 @@ class Importer:
             },
         }
         if is_zone:
-            zones = []
+            zones: dict[str, dict] = {}
             rental_area = 0.0
             for space, room in ready:
                 package = self.month_package_for(room, space)
+                lot_name = space.get("lot_name")
+                if not lot_name:
+                    raise SmartOSError(
+                        f'Dòng {space["row"]}: cột "Lot name" bắt buộc khi tạo booking Zone'
+                    )
+                # Rental area always comes from Excel, including for an existing Zone.
                 leased = float(space["area"] or 0)
                 if leased <= 0:
                     raise SmartOSError(
                         f'Dòng {space["room"]}: Zone cần Diện tích (m2) > 0 để tính Price/m2'
                     )
                 rental_area += leased
-                zones.append({
-                    "zoneId": room["id"],
-                    "lots": [{
-                        "name": space["room"],
-                        "isDefaultName": True,
-                        "leasedArea": leased,
-                        "packages": [{
-                            "id": package["id"],
-                            "amount": space_unit_price(space),
-                        }],
+                zone = zones.setdefault(room["id"], {"zoneId": room["id"], "lots": []})
+                zone["lots"].append({
+                    "name": lot_name,
+                    "isDefaultName": False,
+                    "leasedArea": leased,
+                    "packages": [{
+                        "id": package["id"],
+                        "amount": space_unit_price(space),
                     }],
                 })
             payload["rentalType"] = RENTAL_TYPE_AREA
-            payload["rentalArea"] = rental_area
-            payload["zones"] = zones
+            payload["rentalArea"] = round(rental_area, 2)
+            payload["zones"] = list(zones.values())
             payload["rooms"] = []
         else:
             rooms: dict[str, dict] = {}
@@ -1269,18 +1294,20 @@ class Importer:
     def ensure_contract_record(self, booking: dict, booking_id: str, name: str):
         template_name = booking["template"]
         if not template_name:
+            if booking["contract_no"]:
+                raise SmartOSError("Thiếu mẫu hợp đồng để tạo contract")
             return
         number = booking["contract_no"]
         if not number:
-            self.step("contract", name, "skipped", detail="Có mẫu hợp đồng nhưng thiếu số hợp đồng")
-            return
+            raise SmartOSError("Thiếu số hợp đồng để tạo contract")
         if not (self.urls.get("contract") or "").strip():
-            self.step("contract", name, "skipped", detail="Thiếu URL GraphQL contract")
-            return
+            raise SmartOSError("Thiếu URL GraphQL contract để tạo hợp đồng")
         template_id = self.template_id(template_name)
         if not template_id:
-            self.step("contract", template_name, "skipped", detail="Không thấy contract template cùng tên")
-            return
+            raise SmartOSError(
+                f'Không tìm thấy mẫu hợp đồng "{template_name}" đang hoạt động trên PMS. '
+                "Kiểm tra tên mẫu và trạng thái kích hoạt."
+            )
         found = self.client.items(
             self.urls["contract"],
             "contracts",
@@ -1586,6 +1613,7 @@ class PreviewClient:
         self.calls: list[dict] = []
         self._bookings: dict[str, dict] = {}
         self._room_meta: dict[str, dict] = {}
+        self._rooms: list[dict] = []
         self.locations: dict[str, dict] = {}
         self.floors: list[dict] = []
         self.services: dict[str, dict] = {}
@@ -1611,6 +1639,9 @@ class PreviewClient:
             })
 
     def items(self, url: str, field: str, input_type: str, selection: str, filt: dict) -> list:
+        if field == "rooms":
+            floor_id = (filt.get("floorId") or {}).get("eq")
+            return [room for room in self._rooms if room["floorId"] == floor_id]
         if field == "paymentPeriods":
             return self._preview_periods(filt)
         if field == "paymentMethods":
@@ -1688,7 +1719,7 @@ class PreviewClient:
                 "priceType": package.get("priceType"),
                 "isZone": bool(payload.get("isZone")),
             }
-            return {
+            created = {
                 "id": ref,
                 "isZone": bool(payload.get("isZone")),
                 "area": area,
@@ -1702,6 +1733,10 @@ class PreviewClient:
                     "priceType": package["priceType"],
                 }],
             }
+            self._rooms.append({
+                **created, "name": payload["name"], "floorId": payload["floorId"],
+            })
+            return created
         if field == "mutatePackages":
             return [
                 {

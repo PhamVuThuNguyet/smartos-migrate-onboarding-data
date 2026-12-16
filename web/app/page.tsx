@@ -209,7 +209,7 @@ const SALES_COLUMNS: Record<string, string[]> = {
   createCompany: ["Khách", "Email", "MST", "Người đại diện", "Tòa"],
   createIndividual: ["Khách", "Email", "Tòa"],
   mutatePackages: ["Phòng", "Đơn giá"],
-  createBooking: ["Khách", "Tòa", "Ghi chú", "Bắt đầu", "Kết thúc", "Kỳ", "Cọc", "Số phòng/zone", "Người", "Tiền tệ", "Tỷ giá"],
+  createBooking: ["Khách", "Tòa", "Ghi chú", "Bắt đầu", "Kết thúc", "Kỳ", "Cọc", "Số phòng/zone", "Lot name", "Rental area", "Người", "Tiền tệ", "Tỷ giá"],
   createInvoices: ["Booking", "Ngày phát hành", "Hạn thanh toán", "Số dòng"],
   createInvoicePaymentTransaction: ["Khách", "Số tiền", "Ngày", "Phương thức"],
   completeBooking: ["Booking"],
@@ -598,7 +598,8 @@ function salesCells(call: ApiCall, calls: ApiCall[]): string[] {
   if (call.mutation === "createBooking") {
     const settings = input.paymentSettings as { duration?: number } | undefined;
     const deposit = input.deposit as { requiredAmount?: number } | undefined;
-    const zoneCount = Array.isArray(input.zones) ? input.zones.length : 0;
+    const zones = Array.isArray(input.zones) ? input.zones as { lots?: { name?: string }[] }[] : [];
+    const zoneCount = zones.length;
     const roomCount = Array.isArray(input.rooms) ? input.rooms.length : 0;
     const resourceCount = zoneCount > 0 ? zoneCount : roomCount;
     return [
@@ -610,6 +611,8 @@ function salesCells(call: ApiCall, calls: ApiCall[]): string[] {
       settings?.duration ? `${settings.duration} tháng` : "",
       deposit?.requiredAmount ? displayMoney(deposit.requiredAmount) : "0",
       String(resourceCount),
+      zones.flatMap((zone) => (zone.lots ?? []).map((lot) => lot.name ?? "")).join(", "),
+      String(input.rentalArea ?? ""),
       String(input.numberOfPeople ?? ""),
       String(input.currency ?? ""),
       displayRate(input.exchangeRates),
@@ -658,6 +661,9 @@ function salesCells(call: ApiCall, calls: ApiCall[]): string[] {
       </header>
 
       <form className="panel upload" onSubmit={onSubmit}>
+        <a className="download" href={apiUrl("template")}>
+          Tải template
+        </a>
         <input
           type="file"
           accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

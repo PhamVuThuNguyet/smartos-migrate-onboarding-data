@@ -8,6 +8,7 @@ const nextConfig: NextConfig = {
   },
   async rewrites() {
     return [
+      { source: "/api/template", destination: `${api}/template` },
       { source: "/api/preview", destination: `${api}/preview` },
       { source: "/api/import", destination: `${api}/import` },
       { source: "/api/jobs/:id", destination: `${api}/jobs/:id` },

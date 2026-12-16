@@ -18,6 +18,7 @@ COLUMNS = (
     ("room_type", "Room Type"),
     ("package_type", "Package Type"),
     ("area", "Diện tích (m2)"),
+    ("lot_name", "Lot name"),
     ("service", "Dịch vụ cung cấp"),
     ("rent", "Đơn giá cho thuê/tháng"),
     ("fee", "Đơn giá phí dịch vụ mặc định/tháng"),
@@ -348,7 +349,7 @@ def read_row(number: int, raw: dict) -> tuple[dict, list[dict]]:
             fail("E04", key, f'Dòng {number}: cột "{LABELS[key]}" bắt buộc nhập')
 
     area = parse_number(raw["area"])
-    if not blank(raw["area"]) and (area is None or area < 0):
+    if not blank(raw["area"]) and (area is None or not math.isfinite(area) or area < 0):
         fail("E05", "area", f"Dòng {number}: Diện tích phải là số không âm (PMS cho phép 0)")
     rent = parse_number(raw["rent"])
     if not blank(raw["rent"]) and not (rent and rent > 0):
@@ -392,7 +393,7 @@ def read_row(number: int, raw: dict) -> tuple[dict, list[dict]]:
     elif currency == "VND" and not blank(raw["fx"]):
         fail("E08", "fx", f"Dòng {number}: Tỷ giá phải để trống khi tiền tệ là VNĐ")
 
-    capacity = max(1, round(float(area) / 10)) if area is not None else 1
+    capacity = max(1, round(float(area) / 10)) if area is not None and math.isfinite(area) else 1
     space = {
         "row": number,
         "building": text(raw["building"]),
@@ -403,6 +404,7 @@ def read_row(number: int, raw: dict) -> tuple[dict, list[dict]]:
         "package_type": package_type,
         "price_type": package_type,
         "area": area,
+        "lot_name": text(raw["lot_name"]),
         "capacity": capacity,
         "service": text(raw["service"]),
         "rent": rent,
@@ -415,6 +417,13 @@ def read_row(number: int, raw: dict) -> tuple[dict, list[dict]]:
         return space, errors
 
     name = space["name"]
+    if room_type == ROOM_TYPE_ZONE and not space["lot_name"]:
+        fail("E04", "lot_name", f'Dòng {number}: cột "Lot name" bắt buộc khi tạo booking Zone')
+    if room_type == ROOM_TYPE_ZONE:
+        if space["lot_name"] and len(space["lot_name"]) > 255:
+            fail("E14", "lot_name", f'Dòng {number}: Lot name không được dài hơn 255 ký tự')
+        if area is not None and math.isfinite(area) and area != round(area, 2):
+            fail("E05", "area", f'Dòng {number}: diện tích thuê Zone chỉ được có tối đa 2 chữ số thập phân')
     missing = [key for key in ("start", "end", "cycle", "monthly_calc") if blank(raw[key])]
     if missing:
         columns = ", ".join(f'"{LABELS[key]}"' for key in missing)
@@ -476,6 +485,7 @@ def booking_ranges_overlap(left: dict, right: dict) -> bool:
 def duplicate_rooms(spaces: list[dict]) -> list[dict]:
     """E11: same room in one building with overlapping booking dates.
 
+    Different lots in one Zone can be rented concurrently; PMS validates available area.
     Same room on multiple rows is allowed when date ranges do not overlap
     (or when a row has no booking dates — room-only rows).
     """
@@ -492,6 +502,11 @@ def duplicate_rooms(spaces: list[dict]) -> list[dict]:
             continue
         for index, current in enumerate(rows):
             for other in rows[index + 1 :]:
+                if (
+                    current.get("is_zone") and other.get("is_zone")
+                    and current.get("lot_name") != other.get("lot_name")
+                ):
+                    continue
                 if not booking_ranges_overlap(current, other):
                     continue
                 errors.append(issue(
@@ -613,6 +628,38 @@ def build_error_report(path, issues: list[dict]) -> bytes:
         extra_sheet.append(["Mã lỗi", "Cột", "Thông báo"])
         for item in extras:
             extra_sheet.append([item.get("code") or "", item.get("column") or "", item.get("message") or ""])
+    buffer = BytesIO()
+    workbook.save(buffer)
+    return buffer.getvalue()
+
+
+def build_template() -> bytes:
+    """Downloadable template using the same columns as the Excel reader."""
+    from io import BytesIO
+
+    from openpyxl.comments import Comment
+    from openpyxl.styles import Font, PatternFill
+
+    workbook = openpyxl.Workbook()
+    sheet = workbook.active
+    sheet.title = "Onboarding"
+    sheet.append([label + (" *" if key in REQUIRED else "") for key, label in COLUMNS])
+    sheet.freeze_panes = "A2"
+    for cell, (key, _label) in zip(sheet[1], COLUMNS):
+        cell.font = Font(bold=True)
+        cell.fill = PatternFill("solid", fgColor="DBEAFE")
+        sheet.column_dimensions[cell.column_letter].width = max(18, len(str(cell.value)) + 2)
+        if key == "lot_name":
+            cell.comment = Comment(
+                "Bắt buộc khi tạo booking Zone. Để trống với Room hoặc dòng chỉ tạo khu vực/phòng.",
+                "SmartOS",
+            )
+        elif key == "area":
+            cell.comment = Comment(
+                "Diện tích khi tạo room; đồng thời là Rental area khi tạo booking Zone "
+                "(lớn hơn 0, tối đa 2 chữ số thập phân).",
+                "SmartOS",
+            )
     buffer = BytesIO()
     workbook.save(buffer)
     return buffer.getvalue()
