@@ -334,11 +334,11 @@ class Importer:
         self.locations: dict[str, str] = {}
         self.services: dict[str, str] = {}
         self.floors: dict[tuple[str, str], str] = {}
-        self.rooms: dict[tuple[str, str], dict] = {}
+        self.rooms: dict[tuple, dict] = {}
         self.customers: dict[str, str] = {}
         self.transfer_methods: dict[str, str] = {}
         self.contract_templates: dict[str, str] = {}
-        self.booked_rooms: set[tuple[str, str]] = set()
+        self.booked_rooms: set[tuple] = set()
         self.tax_flags: dict[str, bool] = {}
         self._state_lock = threading.Lock()
 
@@ -408,10 +408,22 @@ class Importer:
             "vacantRooms": sum(1 for key in self.rooms if key not in self.booked_rooms),
         }
 
+    def _room_key(self, building: str, space: dict) -> tuple:
+        full_key = (building, space.get("floor") or "", space["room"])
+        if full_key in self.rooms:
+            return full_key
+        legacy_key = (building, space["room"])
+        if legacy_key in self.rooms:
+            return legacy_key
+        return full_key
+
+    def _get_room(self, building: str, space: dict) -> dict | None:
+        return self.rooms.get(self._room_key(building, space))
+
     def mark_booked(self, booking: dict):
         building = booking["building"]
         for space in booking["spaces"]:
-            key = (building, space["room"])
+            key = self._room_key(building, space)
             if key in self.rooms:
                 self.booked_rooms.add(key)
 
@@ -709,7 +721,7 @@ class Importer:
                 "area": match.get("area", space.get("area")),
                 "capacity": match.get("capacity") or space_people(space),
             }
-            self.rooms[(building, space["room"])] = room
+            self.rooms[(building, space.get("floor") or "", space["room"])] = room
             self.step("room", f"{building} / {space['room']}", "reused", match["id"])
             self.attach_package(room, space)
             return
@@ -745,7 +757,7 @@ class Importer:
             "area": created.get("area", space.get("area")),
             "capacity": created.get("capacity") or capacity,
         }
-        self.rooms[(building, space["room"])] = room
+        self.rooms[(building, space.get("floor") or "", space["room"])] = room
         self.step("room", f"{building} / {space['room']}", "created", created["id"])
         self.step("package", f"{space['room']} / {service}", "created")
         self.attach_package(room, space)
@@ -1026,13 +1038,13 @@ class Importer:
         building = booking["building"]
         spaces = booking["spaces"]
         ready = [
-            (space, self.rooms[(building, space["room"])])
+            (space, room)
             for space in spaces
-            if (building, space["room"]) in self.rooms
+            if (room := self._get_room(building, space)) is not None
         ]
         if len(ready) != len(spaces):
             missing = ", ".join(
-                space["room"] for space in spaces if (building, space["room"]) not in self.rooms
+                space["room"] for space in spaces if self._get_room(building, space) is None
             )
             self.step(
                 "booking",
@@ -1374,9 +1386,9 @@ class Importer:
         building = booking["building"]
         room_id = next(
             (
-                self.rooms[building, space["room"]]["id"]
+                room["id"]
                 for space in booking["spaces"]
-                if (building, space["room"]) in self.rooms
+                if (room := self._get_room(building, space)) is not None
             ),
             "",
         )

@@ -204,6 +204,50 @@ class OnboardingTests(unittest.TestCase):
         existing["areaLots"][0]["leasedArea"] = 11
         self.assertEqual(importer.find_bookings(booking, ready), [])
 
+    def test_different_floors_or_punctuation_do_not_collide_as_duplicate_rooms(self):
+        rows = [
+            row(
+                building="ARTEMIS", floor="Tầng S", room="Tầng S (Welly)",
+                room_type="Room", package_type="Price/room", area=1458, lot_name=None,
+                rent=163752600, name="CÔNG TY CP WELLY FITNESS", tax="0109958217",
+                email="manh.do@wellycorp.com", start="19/05/2022", end="18-05-2032",
+                cycle="Mỗi 3 tháng", monthly_calc="Calendar",
+            ),
+            row(
+                building="ARTEMIS", floor="Tầng S+", room="Tầng S+ (Welly)",
+                room_type="Room", package_type="Price/room", area=972, lot_name=None,
+                rent=245628900, name="CÔNG TY CP WELLY FITNESS", tax="0109958217",
+                email="manh.do@wellycorp.com", start="19/05/2022", end="18-05-2032",
+                cycle="Mỗi 3 tháng", monthly_calc="Calendar",
+            ),
+        ]
+        spaces = [read_row(index, raw)[0] for index, raw in enumerate(rows, start=2)]
+        self.assertEqual(duplicate_rooms(spaces), [])
+
+        same_room_name_diff_floors = [
+            row(floor="Tầng 1", room="Phòng A", room_type="Room", package_type="Price/room", lot_name=None),
+            row(floor="Tầng 2", room="Phòng A", room_type="Room", package_type="Price/room", lot_name=None),
+        ]
+        diff_floor_spaces = [
+            read_row(index, raw)[0] for index, raw in enumerate(same_room_name_diff_floors, start=2)
+        ]
+        self.assertEqual(duplicate_rooms(diff_floor_spaces), [])
+
+        workbook = openpyxl.load_workbook(BytesIO(build_template()))
+        for raw in rows:
+            workbook.active.append([raw[key] for key, _label in COLUMNS])
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "welly.xlsx"
+            workbook.save(path)
+            preview = preview_workbook(path)
+        self.assertEqual(preview["errors"], [])
+        self.assertEqual(preview["error"], "")
+        rooms = [call["input"] for call in preview["calls"] if call["mutation"] == "createRoom"]
+        self.assertEqual(len(rooms), 2)
+        bookings = [call["input"] for call in preview["calls"] if call["mutation"] == "createBooking"]
+        self.assertEqual(len(bookings), 1)
+        self.assertEqual(len(bookings[0]["rooms"]), 2)
+
 
 if __name__ == "__main__":
     unittest.main()

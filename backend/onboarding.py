@@ -482,19 +482,33 @@ def booking_ranges_overlap(left: dict, right: dict) -> bool:
     return start_a < end_b and end_a > start_b
 
 
+def _room_identity(value: str | None) -> str:
+    """Case/accent/whitespace-folded key that preserves punctuation like '+'."""
+    if not value:
+        return ""
+    folded = unicodedata.normalize("NFKD", value)
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    folded = folded.replace("đ", "d").replace("Đ", "d")
+    return re.sub(r"\s+", " ", folded).strip().lower()
+
+
 def duplicate_rooms(spaces: list[dict]) -> list[dict]:
-    """E11: same room in one building with overlapping booking dates.
+    """E11: same room on one floor of one building with overlapping booking dates.
 
     Different lots in one Zone can be rented concurrently; PMS validates available area.
     Same room on multiple rows is allowed when date ranges do not overlap
     (or when a row has no booking dates — room-only rows).
     """
     errors = []
-    by_room: dict[tuple[str, str], list[dict]] = {}
+    by_room: dict[tuple[str, str, str], list[dict]] = {}
     for space in spaces:
         if not space["building"] or not space["room"]:
             continue
-        key = (slug(space["building"]), slug(space["room"]))
+        key = (
+            _room_identity(space["building"]),
+            _room_identity(space.get("floor")),
+            _room_identity(space["room"]),
+        )
         by_room.setdefault(key, []).append(space)
 
     for rows in by_room.values():
