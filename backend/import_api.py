@@ -10,6 +10,7 @@ from calendar import monthrange
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import date, datetime, time, timedelta, timezone
+from time import monotonic, sleep
 from typing import Callable
 
 from identity import (
@@ -1474,12 +1475,19 @@ class Importer:
                         invoice = future.result()
                         if plan["invoice_amount"] > 0 and invoice:
                             created_pays.append({
+                                "period_id": str(plan["period_id"]),
                                 "invoice_id": invoice["id"],
                                 "payment_amount": plan["payment_amount"],
                                 "start": plan["start"],
                             })
                     except (SmartOSError, Exception) as caught:
                         self.record_booking_issue(booking, caught, "invoice")
+
+        if created_pays:
+            self.wait_for_period_invoices(
+                booking_id,
+                {pay["period_id"] for pay in created_pays},
+            )
 
         for pay in created_pays:
             try:
@@ -1512,6 +1520,46 @@ class Importer:
             "payment_amount": payment_amount,
             "existing": existing.get(str(period_id)),
         }
+
+    def wait_for_period_invoices(
+        self,
+        booking_id: str,
+        period_ids: set[str],
+        timeout: float = 15.0,
+    ) -> None:
+        """Wait for reservation service to link invoiceId onto PaymentPeriod before paying.
+
+        createInvoices emits InvoiceItemCreated asynchronously; if createInvoicePaymentTransaction
+        runs before handleInvoiceItemCreated sets PaymentPeriod.invoiceId, handleInvoicePaymentStatusUpdated
+        finds no matching PaymentPeriod and leaves its status as DEBT/UNPAID.
+        """
+        if not period_ids or isinstance(self.client, PreviewClient):
+            return
+        deadline = monotonic() + timeout
+        delay = 0.25
+        while True:
+            try:
+                stored = self.client.items(
+                    self.urls["reservation"],
+                    "paymentPeriods",
+                    "PaymentPeriodQueryInput",
+                    "id invoiceId",
+                    {"bookingId": {"eq": booking_id}},
+                )
+                linked = {
+                    str(item["id"])
+                    for item in stored
+                    if item.get("id") and item.get("invoiceId")
+                }
+                if period_ids <= linked:
+                    return
+            except SmartOSError:
+                pass
+            remaining = deadline - monotonic()
+            if remaining <= 0:
+                return
+            sleep(min(delay, remaining))
+            delay = min(delay * 2, 1.0)
 
     def _create_period_invoice(self, booking, booking_id, name, plan: dict, building: str) -> dict:
         """createInvoices for one period (issueDate is command-level → one call per period date)."""
