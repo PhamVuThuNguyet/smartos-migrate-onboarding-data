@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import base64
+import json
+import math
 import re
 import threading
 import unicodedata
@@ -49,6 +51,28 @@ UTC = timezone.utc
 PACKAGE_UNIT_MONTHS = "MONTHS"
 PAYMENT_UNIT_MONTHS = "MONTHS"
 RENTAL_TYPE_AREA = "AREA"
+QUANTITY_UNIT_M2 = "M2"
+
+# Price lines PMS stores per period. timeQuantity is what the PMS UI shows as "Duration".
+PAYMENT_PERIOD_SELECTION = (
+    "id totalAmount discountAmount startDate endDate "
+    "prices { unit amount leasedArea roomId deskId areaAllocationId startTime endTime "
+    "timeQuantity { unit startTime endTime quantity unitPrice daysInParentUnit } }"
+)
+
+# Same labels as PMS (message.countUnit.* / TIME_UNIT_LABELS).
+COUNT_UNIT_LABELS = {
+    "area": {"en": "m²", "vi": "m²"},
+    "room": {"en": "room", "vi": "phòng"},
+    "desk": {"en": "desk", "vi": "chỗ ngồi"},
+}
+TIME_UNIT_LABELS = {
+    "HOURS": {"en": "hour", "vi": "giờ"},
+    "DAYS": {"en": "day", "vi": "ngày"},
+    "WEEKS": {"en": "week", "vi": "tuần"},
+    "MONTHS": {"en": "month", "vi": "tháng"},
+    "YEARS": {"en": "year", "vi": "năm"},
+}
 
 
 class SmartOSError(Exception):
@@ -150,6 +174,90 @@ def payment_transaction_amount(source: dict, amount: float, apply_tax: bool) -> 
     if not apply_tax:
         return value
     return round(value * 1.1)
+
+
+def round_currency(value: float, currency: str | None) -> float:
+    """PMS roundCurrency: half-up, 2 decimals for USD and none for VND."""
+    factor = 100 if currency == "USD" else 1
+    return math.floor(value * factor + 0.5 + 1e-6) / factor
+
+
+def invoice_total(invoice: dict | None, fallback: float) -> float:
+    """VND total PMS computed (tax, FX and per-line rounding included).
+
+    Paying any other figure leaves the invoice partially paid, or books the excess as a prepayment.
+    """
+    total = (invoice or {}).get("totalAmount")
+    if isinstance(total, (int, float)) and not isinstance(total, bool):
+        return total
+    return fallback
+
+
+def period_price_basis(price: dict) -> str:
+    if price.get("leasedArea") is not None:
+        return "area"
+    return "desk" if price.get("deskId") else "room"
+
+
+def period_fee_unit(basis: str, unit: str) -> dict:
+    count, time_unit = COUNT_UNIT_LABELS[basis], TIME_UNIT_LABELS[unit]
+    labels = {lang: f"{count[lang]}/{time_unit[lang]}" for lang in ("en", "vi")}
+    return {
+        "original": labels["en"],
+        "translations": [{"lang": lang, "content": content} for lang, content in labels.items()],
+    }
+
+
+def period_fee_lines(prices: list[dict]) -> list[dict]:
+    """Group a period's price lines the way PMS groupCompatibleRoomFees does.
+
+    quantity is the leased area (Price/m2), the number of rooms (Price/room) or the number of
+    desks in one room (Price/person). Lines merge only when price, dates and duration all match.
+    """
+    lines: dict[str, dict] = {}
+    for price in prices:
+        slices = [
+            {key: value for key, value in {
+                "unit": graphql_enum(item["unit"]),
+                "startTime": item["startTime"],
+                "endTime": item["endTime"],
+                "quantity": item["quantity"],
+                "unitPrice": item["unitPrice"],
+                "daysInParentUnit": item.get("daysInParentUnit"),
+            }.items() if value is not None}
+            for item in price.get("timeQuantity") or []
+        ]
+        if not slices:
+            continue
+        basis = period_price_basis(price)
+        key = json.dumps([
+            basis,
+            price["roomId"] if basis == "desk" else None,
+            price["unit"], price["amount"], price["startTime"], price["endTime"], slices,
+        ])
+        resource = {
+            name: price[name] for name in ("roomId", "areaAllocationId") if price.get(name)
+        }
+        quantity = price["leasedArea"] if basis == "area" else 1
+        line = lines.get(key)
+        if line is None:
+            lines[key] = {
+                "basis": basis,
+                "unit": graphql_enum(price["unit"]),
+                "unitPrice": price["amount"],
+                "startTime": price["startTime"],
+                "endTime": price["endTime"],
+                "quantity": quantity,
+                "timeQuantity": slices,
+                "resources": [resource],
+                "deskId": price.get("deskId"),
+            }
+            continue
+        line["quantity"] = round(line["quantity"] + quantity, 2)
+        line["deskId"] = None
+        if resource not in line["resources"]:
+            line["resources"].append(resource)
+    return list(lines.values())
 
 
 def _as_iso(moment: datetime) -> str:
@@ -1361,14 +1469,13 @@ class Importer:
             self.urls["payment"],
             "invoices",
             "InvoiceQueryInput",
-            "id code paidAmount status invoiceItems { paymentPeriodId } transactions { id }",
+            "id code paidAmount totalAmount status invoiceItems { paymentPeriodIds } transactions { id }",
             {"bookings": {"some": {"bookingId": {"eq": booking_id}}}},
         )
         by_period = {}
         for invoice in found:
             for item in invoice.get("invoiceItems") or []:
-                period_id = item.get("paymentPeriodId")
-                if period_id:
+                for period_id in item.get("paymentPeriodIds") or []:
                     by_period[str(period_id)] = invoice
         return by_period
 
@@ -1380,44 +1487,50 @@ class Importer:
             return True
         return str(invoice.get("status") or "").lower() == "paid"
 
-    def invoice_item_for_period(self, booking: dict, period: dict, period_id: str, amount: float) -> dict:
-        # Both payment line dates use the same period start timestamp (not period end / end-of-day).
-        day = start_of_day(period["start"])
-        building = booking["building"]
-        room_id = next(
-            (
-                room["id"]
-                for space in booking["spaces"]
-                if (room := self._get_room(building, space)) is not None
-            ),
-            "",
-        )
-        if not room_id:
-            raise SmartOSError("Không có phòng để lập hóa đơn cho kỳ thanh toán")
-        return {
-            "category": graphql_enum("payment-period"),
-            "name": i18n("Tiền thuê"),
-            "startTime": day,
-            "endTime": day,
-            "quantity": 1,
-            "timeQuantity": [{
-                "unit": graphql_enum("months"),
-                "startTime": day,
-                "endTime": day,
-                "quantity": 1,
-                "unitPrice": amount,
-            }],
-            "unit": i18n("kỳ"),
-            "unitPrice": amount,
-            "discountAmount": 0,
-            "paymentPeriodId": period_id,
-            "metadata": {
-                "roomId": room_id,
-                "packageUnit": graphql_enum("months"),
+    def invoice_items_for_period(self, booking: dict, stored_period: dict | None, period_id: str) -> list[dict]:
+        """Room-fee lines for one period: amount = unitPrice × quantity × duration (timeQuantity)."""
+        lines = period_fee_lines((stored_period or {}).get("prices") or [])
+        if not lines:
+            raise SmartOSError("Kỳ thanh toán trên PMS không có dòng giá thuê để lập hóa đơn")
+        currency = booking.get("currency")
+        discount_left = float(stored_period.get("discountAmount") or 0)
+        items = []
+        for line in lines:
+            gross = sum(
+                round_currency(
+                    round_currency(part["unitPrice"] * line["quantity"], currency) * part["quantity"],
+                    currency,
+                )
+                for part in line["timeQuantity"]
+            )
+            discount = round_currency(min(discount_left, gross), currency)
+            discount_left -= discount
+            metadata = {
+                "resources": line["resources"],
+                "isGrouped": True,
+                "packageUnit": line["unit"],
                 "monthlyCalculationType": booking.get("monthly_calc") or "Cycle",
                 "daysOfMonthCalculationType": "DaysOfCalendar",
-            },
-        }
+            }
+            if line["basis"] == "area":
+                metadata["quantityUnit"] = QUANTITY_UNIT_M2
+                metadata["allowsFractionalQuantity"] = True
+            if line["deskId"]:
+                metadata["deskId"] = line["deskId"]
+            items.append({
+                "category": graphql_enum("payment-period"),
+                "name": i18n("Tiền thuê"),
+                "startTime": line["startTime"],
+                "endTime": line["endTime"],
+                "quantity": line["quantity"],
+                "timeQuantity": line["timeQuantity"],
+                "unit": period_fee_unit(line["basis"], line["unit"]),
+                "unitPrice": line["unitPrice"],
+                "discountAmount": discount,
+                "paymentPeriodIds": [period_id],
+                "metadata": metadata,
+            })
+        return items
 
     def invoice_elapsed_periods(self, as_of: date, booking: dict, booking_id: str, name: str, reused: bool = False):
         start = booking["start"]
@@ -1426,7 +1539,7 @@ class Importer:
             self.urls["reservation"],
             "paymentPeriods",
             "PaymentPeriodQueryInput",
-            "id totalAmount startDate endDate",
+            PAYMENT_PERIOD_SELECTION,
             {"bookingId": {"eq": booking_id}},
         )
         due = elapsed_pms_periods(stored, start, end, as_of)
@@ -1457,12 +1570,13 @@ class Importer:
                 if plan["existing"]:
                     invoice = plan["existing"]
                     self.step("invoice", name, "reused", invoice["id"], invoice.get("code") or "")
-                    if plan["invoice_amount"] <= 0 or self.invoice_collected(invoice, plan["invoice_amount"]):
+                    amount = invoice_total(invoice, plan["payment_amount"])
+                    if plan["invoice_amount"] <= 0 or self.invoice_collected(invoice, amount):
                         if plan["invoice_amount"] > 0:
                             self.step("transaction", name, "reused", invoice["id"])
                         continue
                     self.collect_period(
-                        booking, booking_id, name, invoice["id"], plan["payment_amount"],
+                        booking, booking_id, name, invoice["id"], amount,
                         plan["start"], building, customer_id, method,
                     )
                     continue
@@ -1489,7 +1603,7 @@ class Importer:
                             created_pays.append({
                                 "period_id": str(plan["period_id"]),
                                 "invoice_id": invoice["id"],
-                                "payment_amount": plan["payment_amount"],
+                                "payment_amount": invoice_total(invoice, plan["payment_amount"]),
                                 "start": plan["start"],
                             })
                     except (SmartOSError, Exception) as caught:
@@ -1525,7 +1639,7 @@ class Importer:
         )
         period_id = stored_period["id"] if stored_period else f"{booking_id}:period:{index}"
         return {
-            "period": period,
+            "stored_period": stored_period,
             "period_id": period_id,
             "start": start,
             "invoice_amount": invoice_amount,
@@ -1575,14 +1689,12 @@ class Importer:
 
     def _create_period_invoice(self, booking, booking_id, name, plan: dict, building: str) -> dict:
         """createInvoices for one period (issueDate is command-level → one call per period date)."""
-        period = plan["period"]
-        invoice_amount = plan["invoice_amount"]
         period_id = plan["period_id"]
         start = plan["start"]
         invoice_input = {
             "type": graphql_enum("booking"),
             "bookingId": booking_id,
-            "invoiceItems": [self.invoice_item_for_period(booking, period, period_id, invoice_amount)],
+            "invoiceItems": self.invoice_items_for_period(booking, plan["stored_period"], period_id),
         }
         rates = usd_exchange_rates(booking)
         if rates:
@@ -1603,7 +1715,7 @@ class Importer:
             self.urls["payment"],
             "createInvoices",
             "CreateInvoicesCommandInput",
-            "id code",
+            "id code totalAmount",
             payload,
         )
         invoice = invoices[0] if isinstance(invoices, list) else invoices
@@ -1664,6 +1776,53 @@ def preview_booking_monthly(booking: dict, room_meta: dict[str, dict] | None = N
                 amount *= float(info.get("area") or 0)
             monthly += amount
     return monthly
+
+
+def preview_period_prices(booking: dict, room_meta: dict[str, dict], period: dict) -> list[dict]:
+    """Price lines PMS would store for a period, from the createBooking payload."""
+    start, end = start_of_day(period["start"]), end_of_day(period["end"])
+
+    def price(amount, **resource) -> dict:
+        return {
+            "unit": PACKAGE_UNIT_MONTHS,
+            "amount": amount,
+            "startTime": start,
+            "endTime": end,
+            "timeQuantity": [{
+                "unit": PACKAGE_UNIT_MONTHS,
+                "startTime": start,
+                "endTime": end,
+                "quantity": period["months"],
+                "unitPrice": amount,
+            }],
+            **resource,
+        }
+
+    if booking.get("zones"):
+        return [
+            price(
+                package["amount"],
+                roomId=zone["zoneId"],
+                areaAllocationId=f'@areaLot:{zone["zoneId"]}/{lot["name"]}',
+                leasedArea=lot["leasedArea"],
+            )
+            for zone in booking["zones"]
+            for lot in zone["lots"]
+            for package in lot["packages"]
+        ]
+    prices = []
+    for room in booking.get("rooms") or []:
+        info = room_meta.get(str(room["id"])) or {}
+        per_person = normalize_price_type(info.get("priceType")) == PRICE_TYPE_PER_PERSON
+        for package in room["packages"]:
+            if not per_person:
+                prices.append(price(package["amount"], roomId=room["id"]))
+                continue
+            for seat in range(1, int(info.get("capacity") or 1) + 1):
+                prices.append(price(
+                    package["amount"], roomId=room["id"], deskId=f'@desk:{room["id"]}/{seat}',
+                ))
+    return prices
 
 
 class PreviewClient:
@@ -1749,6 +1908,7 @@ class PreviewClient:
                 "totalAmount": monthly * period["months"],
                 "startDate": start_of_day(period["start"]),
                 "endDate": end_of_day(period["end"]),
+                "prices": preview_period_prices(booking, self._room_meta, period),
             }
             for index, period in enumerate(
                 booking_periods(start, end, duration, monthly_calc),
