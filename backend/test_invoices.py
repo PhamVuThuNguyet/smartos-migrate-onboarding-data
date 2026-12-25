@@ -184,7 +184,7 @@ class InvoiceQuantityDurationTests(InvoicePaymentPeriodSyncTests):
     def items_for(self, *prices, **period):
         importer = self.make_importer(Mock())
         return importer.invoice_items_for_period(
-            self.booking, {"prices": list(prices), **period}, "period-1",
+            self.booking, {"prices": list(prices), **period}, "period-1", Q2[0],
         )
 
     def test_price_per_m2_uses_area_as_quantity_and_months_as_duration(self):
@@ -233,6 +233,13 @@ class InvoiceQuantityDurationTests(InvoicePaymentPeriodSyncTests):
         self.assertNotIn("deskId", items[0]["metadata"])
         self.assertEqual(items[1]["metadata"]["deskId"], "desk-3")
 
+    def test_every_line_date_is_the_period_start(self):
+        [item] = self.items_for(period_price(164125, leasedArea=935, areaAllocationId="lot-1"))
+
+        day = start_of_day(Q2[0])
+        for line in (item, *item["timeQuantity"]):
+            self.assertEqual((line["startTime"], line["endTime"]), (day, day))
+
     def test_partial_month_keeps_pms_day_slice(self):
         day = {
             "unit": "DAYS",
@@ -246,7 +253,8 @@ class InvoiceQuantityDurationTests(InvoicePaymentPeriodSyncTests):
             period_price(164125, slices=[day], leasedArea=935, areaAllocationId="lot-1"),
         )
 
-        self.assertEqual(item["timeQuantity"], [day])
+        start = start_of_day(Q2[0])
+        self.assertEqual(item["timeQuantity"], [{**day, "startTime": start, "endTime": start}])
 
     def test_period_discount_is_spread_over_lines(self):
         items = self.items_for(

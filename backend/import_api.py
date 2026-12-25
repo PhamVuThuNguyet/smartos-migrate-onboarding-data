@@ -1487,13 +1487,17 @@ class Importer:
             return True
         return str(invoice.get("status") or "").lower() == "paid"
 
-    def invoice_items_for_period(self, booking: dict, stored_period: dict | None, period_id: str) -> list[dict]:
+    def invoice_items_for_period(
+        self, booking: dict, stored_period: dict | None, period_id: str, start: date,
+    ) -> list[dict]:
         """Room-fee lines for one period: amount = unitPrice × quantity × duration (timeQuantity)."""
         lines = period_fee_lines((stored_period or {}).get("prices") or [])
         if not lines:
             raise SmartOSError("Kỳ thanh toán trên PMS không có dòng giá thuê để lập hóa đơn")
         currency = booking.get("currency")
         discount_left = float(stored_period.get("discountAmount") or 0)
+        # Every date on the line is the period start (not the period end), duration slices included.
+        day = start_of_day(start)
         items = []
         for line in lines:
             gross = sum(
@@ -1520,10 +1524,12 @@ class Importer:
             items.append({
                 "category": graphql_enum("payment-period"),
                 "name": i18n("Tiền thuê"),
-                "startTime": line["startTime"],
-                "endTime": line["endTime"],
+                "startTime": day,
+                "endTime": day,
                 "quantity": line["quantity"],
-                "timeQuantity": line["timeQuantity"],
+                "timeQuantity": [
+                    {**part, "startTime": day, "endTime": day} for part in line["timeQuantity"]
+                ],
                 "unit": period_fee_unit(line["basis"], line["unit"]),
                 "unitPrice": line["unitPrice"],
                 "discountAmount": discount,
@@ -1694,7 +1700,7 @@ class Importer:
         invoice_input = {
             "type": graphql_enum("booking"),
             "bookingId": booking_id,
-            "invoiceItems": self.invoice_items_for_period(booking, plan["stored_period"], period_id),
+            "invoiceItems": self.invoice_items_for_period(booking, plan["stored_period"], period_id, start),
         }
         rates = usd_exchange_rates(booking)
         if rates:
